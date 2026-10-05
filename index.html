@@ -843,7 +843,7 @@
     {n:'Straight-Arm Pulldown', a:['straight arm pulldown'], p:'Back', s:[], bank:true},
     {n:'Face Pull', a:['face pulls'], p:'Shoulders', s:['Back']},
     // Shoulders
-    {n:'Shoulder Press', a:['dumbbell shoulder press','seated shoulder press'], p:'Shoulders', s:['Triceps']},
+    {n:'Shoulder Press', a:['dumbbell shoulder press','seated shoulder press','standing shoulder press','dumbbell overhead press','db shoulder press'], p:'Shoulders', s:['Triceps']},
     {n:'Overhead Press', a:['barbell overhead press','military press','ohp'], p:'Shoulders', s:['Triceps'], bb:true, bank:true},
     {n:'Arnold Press', p:'Shoulders', s:['Triceps'], bank:true},
     {n:'Lateral Raise', a:['lateral raises','side raise','cable lateral raise'], p:'Shoulders', s:[]},
@@ -893,6 +893,26 @@
     for(const [re, n] of rules){ if(re.test(k + ' ')) return LIB_INDEX.get(normEx(n)) || null; }
     return null;
   }
+  // Canonical key for a movement name, so the same lift typed slightly
+  // differently on different days ("Shoulder Press" / "shoulder press" /
+  // "Dumbbell Shoulder Press") shares ONE history. Library names + aliases
+  // first, then case / punctuation / plural-insensitive.
+  const _canonCache = new Map();
+  function canonTarget(name){
+    const k = normEx(name);
+    if(!k) return '';
+    if(_canonCache.has(k)) return _canonCache.get(k);
+    let hit = LIB_INDEX.get(k);
+    if(!hit){
+      const sing = k.replace(/s\b/g, '');
+      for(const [key, e] of LIB_INDEX){ if(key.replace(/s\b/g,'') === sing){ hit = e; break; } }
+    }
+    const out = (hit ? normEx(hit.n) : k).replace(/s\b/g, '');
+    _canonCache.set(k, out);
+    return out;
+  }
+  const varKey = (v) => normEx(v);
+
   // Fills in main / assisting muscles for a plan or bank slot that hasn't
   // been tagged yet. Never overrides a main muscle the person picked; only
   // fills 'Other'. Returns true if anything changed.
@@ -1814,15 +1834,15 @@
         // Keyed by movement name, not slotId — the same movement (e.g. "Row")
         // has a different slotId on each day's plan, but should share one
         // history regardless of which day (or an ad-hoc add) it was logged on.
-        if(e.variation) varMap[e.target] = e.variation;
+        if(e.variation) varMap[canonTarget(e.target)] = e.variation;
         const hasData = e.sets && e.sets.some(x => x.weight || x.reps);
         if(hasData){
           const entry = {
             date: s.date, variation: e.variation, sets: e.sets,
             unilateral: !!e.unilateral, barbell: !!e.barbell, barWeight: e.barWeight
           };
-          perfByTarget[e.target] = entry;
-          if(e.variation) perfByVariation[e.variation] = entry;
+          perfByTarget[canonTarget(e.target)] = entry;
+          if(e.variation) perfByVariation[varKey(e.variation)] = entry;
 
           // Track the single heaviest set ever logged, raw weight as entered
           // (not the barbell/unilateral-adjusted total) — so the log screen
@@ -1832,8 +1852,9 @@
             const w = parseFloat(set.weight) || 0;
             if(w <= 0) return;
             const rec = {weight: set.weight, reps: set.reps, date: s.date};
-            if(!bestByTarget[e.target] || w > (parseFloat(bestByTarget[e.target].weight)||0)) bestByTarget[e.target] = rec;
-            if(e.variation && (!bestByVariation[e.variation] || w > (parseFloat(bestByVariation[e.variation].weight)||0))) bestByVariation[e.variation] = rec;
+            const ck = canonTarget(e.target), vk = varKey(e.variation);
+            if(!bestByTarget[ck] || w > (parseFloat(bestByTarget[ck].weight)||0)) bestByTarget[ck] = rec;
+            if(e.variation && (!bestByVariation[vk] || w > (parseFloat(bestByVariation[vk].weight)||0))) bestByVariation[vk] = rec;
           });
         }
       });
@@ -1856,7 +1877,7 @@
   // selected, falling back to any variation of the movement, same preference
   // order as getPrevPerformance.
   function getBestPerformance(ex){
-    return state.bestPerformanceByVariation[ex.variation] || state.bestPerformanceBySlot[ex.target] || null;
+    return state.bestPerformanceByVariation[varKey(ex.variation)] || state.bestPerformanceBySlot[canonTarget(ex.target)] || null;
   }
 
   // Most recent prior logged performance for this exercise, excluding the
@@ -1865,9 +1886,9 @@
   // falling back to "any variation of this movement" if there's no history
   // for this specific variation yet.
   function getPrevPerformance(ex){
-    const exact = state.lastPerformanceByVariation[ex.variation];
+    const exact = state.lastPerformanceByVariation[varKey(ex.variation)];
     if(exact && exact.date !== state.session.date) return exact;
-    const perf = state.lastPerformanceBySlot[ex.target];
+    const perf = state.lastPerformanceBySlot[canonTarget(ex.target)];
     if(!perf || perf.date === state.session.date) return null;
     return perf;
   }
@@ -1957,8 +1978,8 @@
         // offers — otherwise a day that only ever offers "Incline" could get
         // silently overridden by "Flat" just because some other day's slot
         // (sharing the same movement name) was logged more recently.
-        const remembered = state.lastVariationBySlot[s.target];
-        const variation = (remembered && s.variations.includes(remembered)) ? remembered : s.variations[0];
+        const remembered = state.lastVariationBySlot[canonTarget(s.target)];
+        const variation = (remembered && s.variations.find(v => varKey(v) === varKey(remembered))) || s.variations[0];
         return {
           slotId: s.id,
           target: s.target,
@@ -2592,7 +2613,7 @@
       target = sel.value;
       sourceSlot = findSlotDefinitionByTarget(target);
     }
-    const variation = state.lastVariationBySlot[target] || (sourceSlot ? sourceSlot.variations[0] : target);
+    const variation = state.lastVariationBySlot[canonTarget(target)] || (sourceSlot ? sourceSlot.variations[0] : target);
     state.session.exercises.push({
       slotId: null,
       target,
@@ -2847,8 +2868,8 @@
           ordered.push(remaining[idx]);
           remaining.splice(idx,1);
         } else {
-          const remembered = state.lastVariationBySlot[s.target];
-          const variation = (remembered && s.variations.includes(remembered)) ? remembered : s.variations[0];
+          const remembered = state.lastVariationBySlot[canonTarget(s.target)];
+          const variation = (remembered && s.variations.find(v => varKey(v) === varKey(remembered))) || s.variations[0];
           ordered.push({
             slotId: s.id,
             target: s.target,
@@ -3080,15 +3101,15 @@
     });
     state.session.exercises.forEach(e => {
       if(!e.target) return;
-      if(e.variation) state.lastVariationBySlot[e.target] = e.variation;
+      if(e.variation) state.lastVariationBySlot[canonTarget(e.target)] = e.variation;
       const hasData = e.sets && e.sets.some(x => x.weight || x.reps);
       if(hasData){
         const entry = {
           date: state.session.date, variation: e.variation, sets: e.sets,
           unilateral: !!e.unilateral, barbell: !!e.barbell, barWeight: e.barWeight
         };
-        state.lastPerformanceBySlot[e.target] = entry;
-        if(e.variation) state.lastPerformanceByVariation[e.variation] = entry;
+        state.lastPerformanceBySlot[canonTarget(e.target)] = entry;
+        if(e.variation) state.lastPerformanceByVariation[varKey(e.variation)] = entry;
       }
     });
     await renderCalendars();
@@ -3318,8 +3339,8 @@
         if(!e.variation) return;
         const sets = (e.sets||[]).filter(x => x.weight || x.reps);
         if(!sets.length) return;
-        const norm = e.variation.trim().toLowerCase();
-        const key = e.target+'::'+norm;
+        const norm = varKey(e.variation);
+        const key = canonTarget(e.target)+'::'+norm;
         if(!groups.has(key)) groups.set(key, {target: e.target, entries: [], dayCounts: {}, labelCounts: {}});
         const g = groups.get(key);
         g.entries.push({date: s.date, dayId: s.dayId, sets, deload: !!s.deload, note: e.note});
@@ -3360,6 +3381,21 @@
     return out;
   }
 
+  // Every logged entry for this movement across ALL days (matched by
+  // canonical name), plus this day's own missed / no-numbers placeholders.
+  function fullLogCrossDayRows(slot, sessions, ownRows){
+    const ck = canonTarget(slot.target);
+    const logged = [];
+    sessions.forEach(s => (s.exercises||[]).forEach(e => {
+      if(canonTarget(e.target) !== ck) return;
+      const sets = (e.sets||[]).filter(x => x.weight || x.reps);
+      if(!sets.length) return;
+      logged.push({date: s.date, missed: false, sets, variation: e.variation, deload: !!s.deload, note: e.note, dayId: s.dayId});
+    }));
+    const extras = (ownRows||[]).filter(r => r.missed || r.noData);
+    return logged.concat(extras).sort((a,b) => a.date < b.date ? 1 : -1);
+  }
+
   function fullLogSlotHtml(d, slot, sessions, variationGroups){
     const weeklyRows = fullLogSlotWeeklyRows(d.id, slot, sessions);
     const missedRows = weeklyRows.filter(r => r.missed);
@@ -3373,13 +3409,16 @@
     const ambiguous = (slot.variations || []).length > 1;
 
     if(!ambiguous){
-      if(weeklyRows.length === 0){
+      // Same movement on several days (e.g. Shoulder Press Day 1 + Day 3)
+      // shares one combined history, each entry tagged with its day.
+      const rows = fullLogCrossDayRows(slot, sessions, weeklyRows);
+      if(rows.length === 0){
         return `<div class="ps-row"><div class="ps-top"><span class="ps-name">${escapeHtml(slot.target)}</span><span class="ps-meta">No data yet</span></div></div>`;
       }
-      return fullLogSimpleSlotRowHtml(d, slot, weeklyRows);
+      return fullLogSimpleSlotRowHtml(d, slot, rows);
     }
 
-    const groups = variationGroups.filter(g => g.target === slot.target && g.homeDay === d.id)
+    const groups = variationGroups.filter(g => canonTarget(g.target) === canonTarget(slot.target) && g.homeDay === d.id)
       .sort((a,b) => b.entries.length - a.entries.length);
     if(groups.length === 0){
       if(missedRows.length === 0){
@@ -3401,7 +3440,7 @@
         <span class="fl-hist-sets missed-label">Missed</span>
       </div>`;
     return `<div class="fl-hist-row${r.deload ? ' deload' : ''}">
-        <span class="fl-hist-date">${fmtDate(r.date)}${r.deload ? '<span class="deload-tag">Deload</span>' : ''}</span>
+        <span class="fl-hist-date">${fmtDate(r.date)}${r.dayId ? ` <span style="font-size:10px; color:var(--text-faint);">${(DAYS.find(x => x.id === r.dayId)||{label:''}).label.replace('Day ','D')}</span>` : ''}${r.deload ? '<span class="deload-tag">Deload</span>' : ''}</span>
         <span class="fl-hist-sets">${r.noData ? '<span style="font-style:italic;opacity:.7;">Done — no numbers logged</span>' : fullLogSetsStr(r.sets)}</span>
       </div>${r.note && r.note.trim() ? `<div class="fl-hist-note">${escapeHtml(r.note.trim())}</div>` : ''}`;
   }
@@ -3629,8 +3668,9 @@
 
   async function renderProgressExerciseOptions(){
     const sessions = await getAllSessions();
-    const names = new Set();
-    sessions.forEach(s => s.exercises.forEach(e => { if(e.sets.some(x=>x.weight||x.reps)) names.add(e.target); }));
+    const canonLabel = new Map(); // canonical key -> display name (most recent spelling)
+    sessions.forEach(s => s.exercises.forEach(e => { if(e.sets.some(x=>x.weight||x.reps)) canonLabel.set(canonTarget(e.target), e.target); }));
+    const names = new Set(canonLabel.values());
     const sel = $('progressExerciseSelect');
     const prev = sel.value;
     sel.innerHTML = '';
@@ -3700,7 +3740,7 @@
   function rowsForTarget(target, sessions){
     const rows = [];
     sessions.forEach(s => {
-      const matches = s.exercises.filter(e => e.target === target);
+      const matches = s.exercises.filter(e => canonTarget(e.target) === canonTarget(target));
       matches.forEach(ex => {
         const best = topSet(ex.sets);
         if(!best) return;
@@ -3823,13 +3863,16 @@
     if(!wrap) return;
 
     const byTarget = {};
+    const trendLabel = {};
     // Deload days are intentionally light — leave them out of trend math so
     // they don't read as a regression.
     sessions.filter(s => !s.deload).forEach(s => s.exercises.forEach(e => {
       const best = topSet(e.sets);
       if(!best || !(parseFloat(best.weight) > 0)) return;
-      if(!byTarget[e.target]) byTarget[e.target] = [];
-      byTarget[e.target].push({date:s.date, weight: trueWeight(e, best.weight), reps: parseFloat(best.reps)||0});
+      const ck = canonTarget(e.target);
+      trendLabel[ck] = e.target;
+      if(!byTarget[ck]) byTarget[ck] = [];
+      byTarget[ck].push({date:s.date, weight: trueWeight(e, best.weight), reps: parseFloat(best.reps)||0});
     }));
 
     const loggedSessions = sessions.filter(sessionHasLoggedData);
@@ -3855,7 +3898,7 @@
       if(arr.length < 2) return null;
       const first = arr[0], latest = arr[arr.length-1];
       const deltaPct = first.weight ? ((latest.weight-first.weight)/first.weight*100) : 0;
-      return {target, first, latest, deltaPct, count:arr.length};
+      return {target: trendLabel[target] || target, first, latest, deltaPct, count:arr.length};
     }).filter(Boolean);
 
     // Order by where each movement falls in the weekly program (Day 1 top to
@@ -4586,7 +4629,7 @@
       if(state.session){
         persistSession(state.session);
         state.session.exercises.forEach(e => {
-          if(e.target && e.variation) state.lastVariationBySlot[e.target] = e.variation;
+          if(e.target && e.variation) state.lastVariationBySlot[canonTarget(e.target)] = e.variation;
         });
       }
     }
