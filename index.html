@@ -733,7 +733,7 @@
 
       <h2 class="section-title">Export for a spreadsheet</h2>
       <div class="card">
-        <div class="hint" style="margin-top:0;">A plain table of every logged set — date, day, exercise, variation, set number, weight, reps, rest — one row per set. Copy it and paste straight into Google Sheets or Excel; it'll split into columns automatically.</div>
+        <div class="hint" style="margin-top:0;">Your progress, organized: a summary of what's going up, a tab for each workout day with exercises down the side and dates across the top, and a tab with every raw set. Opens in Excel, Numbers or Google Sheets (File → Import).</div>
         <button class="btn block ghost" id="exportSheetBtn">Generate spreadsheet export</button>
         <div id="exportSheetResult"></div>
       </div>
@@ -1643,6 +1643,7 @@
   async function refreshForUnitChange(){
     updateUnitToggleBtn();
     if(state.session) renderExerciseList();
+    if(bankPanelOpen) renderBankPanel();
     await renderProgressExerciseOptions();
   }
   $('unitToggleBtn').addEventListener('click', async () => {
@@ -3826,12 +3827,12 @@
 
     html += `<h2 class="section-title">History (${rows.length} log${rows.length===1?'':'s'})</h2>`;
     html += rows.slice().reverse().map(r => {
-      const breakdown = r.barbell ? ` (${r.rawWeight}/side+${r.barWeight})` : r.unilateral ? ` (${r.rawWeight}×2)` : '';
+      const breakdown = r.barbell ? ` (${displayWeight(r.rawWeight)}/side+${displayWeight(r.barWeight)})` : r.unilateral ? ` (${displayWeight(r.rawWeight)}×2)` : '';
       const sideNote = r.side ? ` ${r.side}` : '';
       return `
       <div class="hist-row">
         <span class="d">${fmtDate(r.date)}</span>
-        <span class="best">${r.weight || '–'}${breakdown} × ${r.reps || '–'}${sideNote}${r.rest?` · ${fmtRest(r.rest)} rest`:''} <span style="color:var(--text-faint);">— ${r.variation}</span></span>
+        <span class="best">${r.weight ? displayWeight(r.weight)+' '+unitLabel() : '–'}${breakdown} × ${r.reps || '–'}${sideNote}${r.rest?` · ${fmtRest(r.rest)} rest`:''} <span style="color:var(--text-faint);">— ${r.variation}</span></span>
         <span class="phase-tag ${r.phase}">${PHASE_LABEL[r.phase]}</span>
       </div>
     `;
@@ -4439,74 +4440,269 @@
     el.className = 'backup-msg ' + (ok ? 'ok' : 'err');
   }
 
-  // ---------- SPREADSHEET EXPORT (one row per logged set, tab-separated) ----------
+  // ---------- SPREADSHEET EXPORT ----------
+  // Builds a real .xlsx: a Summary tab, one tab per workout day (exercises down
+  // the side, dates across the top), and an "All sets" tab with the raw rows.
   function tsvEscape(v){
     return String(v == null ? '' : v).replace(/\t/g, ' ').replace(/\r?\n/g, ' ');
   }
 
-  async function buildSpreadsheetExport(){
-    const sessions = (await getAllSessions()).filter(sessionHasLoggedData); // ascending by date
-    const headers = ['Date','Day','Focus','Exercise','Variation','Set',`Weight (${unitLabel()})`,'Reps','Rest (s)','Note'];
-    const lines = [headers.join('\t')];
-    sessions.forEach(s => {
-      const dayMeta = DAYS.find(d => d.id === s.dayId);
-      const dayLabel = dayMeta ? dayMeta.label : s.dayId;
-      const focus = dayMeta ? dayMeta.type : '';
-      s.exercises.forEach(e => {
-        (e.sets||[]).forEach((set, i) => {
-          if(!(set.weight || set.reps)) return;
-          lines.push([
-            s.date, dayLabel, focus, e.target, e.variation || '', i+1,
-            set.weight ? displayWeight(set.weight) : '', set.reps || '', set.rest || '', i === 0 ? (e.note || '') : ''
-          ].map(tsvEscape).join('\t'));
-        });
-      });
-    });
-    return lines.join('\n');
+  const XS = {plain:0, header:1, title:2, name:3, cell:4, up:5, down:6, deload:7, note:8};
+
+  function exportSetsText(sets){
+    const w = s => s.weight ? displayWeight(s.weight) : '–';
+    if(sets.every(s => w(s) === w(sets[0]) && !s.side)){
+      const reps = sets.map(s => s.reps || '–').join(', ');
+      return sets[0].weight ? `${w(sets[0])} ${unitLabel()} × ${reps}` : `${reps} reps`;
+    }
+    return sets.map(s => `${w(s)}×${s.reps || '–'}${s.side ? ' '+s.side : ''}`).join(', ');
   }
 
-  $('exportSheetBtn').addEventListener('click', async () => {
-    $('exportSheetBtn').textContent = 'Gathering…';
-    const tsv = await buildSpreadsheetExport();
-    $('exportSheetBtn').textContent = 'Generate spreadsheet export';
+  function exportScore(entry){
+    let best = 0;
+    entry.sets.forEach(s => {
+      const score = trueWeight(entry, s.weight) * (1 + (parseFloat(s.reps)||0)/30);
+      if(score > best) best = score;
+    });
+    return best;
+  }
+  function exportTrend(now, before){
+    const a = exportScore(before), b = exportScore(now);
+    if(!a || !b) return 0;
+    const d = (b-a)/a;
+    return d > 0.02 ? 1 : d < -0.02 ? -1 : 0;
+  }
 
+  // One group per day + movement + variation; one entry per date inside it.
+  function buildExportGroups(sessions){
+    const days = new Map();
+    sessions.forEach(s => {
+      if(!days.has(s.dayId)) days.set(s.dayId, {id:s.dayId, dates:new Set(), groups:new Map()});
+      const day = days.get(s.dayId);
+      (s.exercises||[]).forEach(e => {
+        const sets = (e.sets||[]).filter(x => x.weight || x.reps);
+        if(!e.target || !sets.length) return;
+        day.dates.add(s.date);
+        const variation = e.variation || e.target;
+        const key = canonTarget(e.target) + '::' + varKey(variation);
+        if(!day.groups.has(key)) day.groups.set(key, {target:e.target, variation, entries:new Map()});
+        const g = day.groups.get(key);
+        let entry = g.entries.get(s.date);
+        if(!entry){
+          entry = {date:s.date, deload:!!s.deload, barbell:!!e.barbell, unilateral:!!e.unilateral,
+                   barWeight:e.barWeight, sets:[], seen:new Set(), notes:new Set()};
+          g.entries.set(s.date, entry);
+        }
+        // The same movement saved twice on one day with identical sets is a duplicate.
+        const sig = JSON.stringify(sets.map(x => [x.weight, x.reps, x.side||'']));
+        if(!entry.seen.has(sig)){ entry.seen.add(sig); entry.sets.push(...sets); }
+        if(e.note && e.note.trim()) entry.notes.add(e.note.trim());
+      });
+    });
+    const order = id => { const i = DAYS.findIndex(d => d.id === id); return i < 0 ? 99 : i; };
+    return Array.from(days.values()).filter(d => d.groups.size)
+      .sort((a,b) => order(a.id) - order(b.id))
+      .map(d => {
+        const meta = DAYS.find(x => x.id === d.id);
+        const planOrder = (state.plans[d.id]||[]).map(p => canonTarget(p.target));
+        const rank = g => { const i = planOrder.indexOf(canonTarget(g.target)); return i < 0 ? 999 : i; };
+        return {
+          label: meta ? meta.label : d.id, type: meta ? meta.type : '',
+          dates: Array.from(d.dates).sort(),
+          groups: Array.from(d.groups.values()).sort((a,b) => rank(a) - rank(b)),
+        };
+      });
+  }
+
+  function exportName(g){
+    return varKey(g.target) === varKey(g.variation) ? g.target : `${g.target} (${g.variation})`;
+  }
+  function exportHow(g){
+    const all = Array.from(g.entries.values()), last = all[all.length-1];
+    return last.barbell ? 'per side + bar' : last.unilateral ? 'each hand/side' : '';
+  }
+
+  function buildExportSheets(sessions){
+    const days = buildExportGroups(sessions);
+    const c = (v, s) => ({v, s});
+    const sheets = [];
+
+    const sum = [
+      [c(`Progress summary (${unitLabel()})`, XS.title)],
+      [c('Compares your best set, first session vs. latest. More reps at the same weight counts as up. Deloads are left out.', XS.note)],
+      [],
+    ];
+    days.forEach(d => {
+      sum.push([c(`${d.label} — ${d.type}`, XS.title)]);
+      sum.push(['Exercise','Weight is','Times logged','First','Latest','Best','Trend'].map(x => c(x, XS.header)));
+      d.groups.forEach(g => {
+        const all = Array.from(g.entries.values());
+        let real = all.filter(x => !x.deload);
+        const count = real.length;
+        if(!count) real = all;
+        const best = real.reduce((a,b) => exportScore(b) > exportScore(a) ? b : a);
+        const top = x => `${exportSetsText([{...(topSet(x.sets) || x.sets[0]), side:null}])}  (${fmtDate(x.date)})`;
+        const t = real.length < 2 ? null : exportTrend(real[real.length-1], real[0]);
+        sum.push([
+          c(exportName(g), XS.name), c(exportHow(g), XS.cell), c(count, XS.cell),
+          c(top(real[0]), XS.cell), c(top(real[real.length-1]), XS.cell), c(top(best), XS.cell),
+          t === null ? c('Need 2+ logs', XS.cell) : t > 0 ? c('↑ Up', XS.up) : t < 0 ? c('↓ Down', XS.down) : c('→ Steady', XS.cell),
+        ]);
+      });
+      sum.push([]);
+    });
+    sheets.push({name:'Summary', rows:sum, widths:[38,16,13,25,25,25,15], freezeRow:0, freezeCol:0});
+
+    days.forEach(d => {
+      const rows = [
+        [c(`${d.label} — ${d.type}`, XS.title)],
+        [c('Green = better than the time before · Red = lower · Yellow = deload', XS.note)],
+        [c('Exercise', XS.header), ...d.dates.map(x => c(`${fmtDate(x)}/${x.slice(2,4)}`, XS.header))],
+      ];
+      d.groups.forEach(g => {
+        const how = exportHow(g);
+        let prev = null;
+        rows.push([c(exportName(g) + (how ? `\n${how}` : ''), XS.name), ...d.dates.map(date => {
+          const x = g.entries.get(date);
+          if(!x) return c('', XS.cell);
+          let text = exportSetsText(x.sets);
+          if(x.notes.size) text += '\nNote: ' + Array.from(x.notes).join(' / ');
+          if(x.deload) return c(text, XS.deload);
+          const t = prev ? exportTrend(x, prev) : 0;
+          prev = x;
+          return c(text, t > 0 ? XS.up : t < 0 ? XS.down : XS.cell);
+        })]);
+      });
+      sheets.push({name:`${d.label} - ${d.type}`, rows, widths:[32, ...d.dates.map(() => 23)], freezeRow:3, freezeCol:1});
+    });
+
+    const raw = [['Date','Day','Focus','Exercise','Variation','Set',`Weight (${unitLabel()})`,'Reps','Rest (s)','Note'].map(x => c(x, XS.header))];
+    const num = v => v !== '' && v != null && isFinite(v) ? Number(v) : (v || '');
+    sessions.forEach(s => {
+      const meta = DAYS.find(d => d.id === s.dayId);
+      (s.exercises||[]).forEach(e => (e.sets||[]).forEach((set, i) => {
+        if(!(set.weight || set.reps)) return;
+        raw.push([s.date, meta ? meta.label : s.dayId, meta ? meta.type : '', e.target, e.variation || '', i+1,
+          num(displayWeight(set.weight)), num(set.reps), num(set.rest), i === 0 ? (e.note || '') : ''].map(v => c(v, XS.plain)));
+      }));
+    });
+    sheets.push({name:'All sets', rows:raw, widths:[12,9,18,26,30,6,12,7,9,35], freezeRow:1, freezeCol:0});
+    return sheets;
+  }
+
+  // Minimal .xlsx writer (an uncompressed zip of XML files) — no library, works offline.
+  function makeXlsx(sheets){
+    const x = v => String(v).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
+      .replace(/[&<>"]/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[ch]));
+    const col = i => { let s = ''; for(i++; i; i = Math.floor((i-1)/26)) s = String.fromCharCode(65 + (i-1)%26) + s; return s; };
+    const used = new Set();
+    const names = sheets.map(sh => {
+      const base = sh.name.replace(/[\\\/?*\[\]:]/g, ' ').replace(/^'+|'+$/g, '').slice(0,31) || 'Sheet';
+      let n = base, k = 2;
+      while(used.has(n.toLowerCase())) n = base.slice(0,27) + ' ' + (k++);
+      used.add(n.toLowerCase());
+      return n;
+    });
+    const head = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+    const ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"';
+    const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    const ct = 'application/vnd.openxmlformats-officedocument.spreadsheetml';
+    const files = [];
+    files.push(['[Content_Types].xml', head + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>' +
+      `<Override PartName="/xl/workbook.xml" ContentType="${ct}.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="${ct}.styles+xml"/>` +
+      sheets.map((_,i) => `<Override PartName="/xl/worksheets/sheet${i+1}.xml" ContentType="${ct}.worksheet+xml"/>`).join('') + '</Types>']);
+    files.push(['_rels/.rels', head + `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>`]);
+    files.push(['xl/workbook.xml', head + `<workbook ${ns} xmlns:r="${rel}"><sheets>` +
+      names.map((n,i) => `<sheet name="${x(n)}" sheetId="${i+1}" r:id="rId${i+1}"/>`).join('') + '</sheets></workbook>']);
+    files.push(['xl/_rels/workbook.xml.rels', head + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      sheets.map((_,i) => `<Relationship Id="rId${i+1}" Type="${rel}/worksheet" Target="worksheets/sheet${i+1}.xml"/>`).join('') +
+      `<Relationship Id="rId${sheets.length+1}" Type="${rel}/styles" Target="styles.xml"/></Relationships>`]);
+    const fill = rgb => `<fill><patternFill patternType="solid"><fgColor rgb="FF${rgb}"/><bgColor indexed="64"/></patternFill></fill>`;
+    const xf = (font, f, border) => `<xf numFmtId="0" fontId="${font}" fillId="${f}" borderId="${border}" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="top" wrapText="${border}"/></xf>`;
+    const side = t => `<${t} style="thin"><color rgb="FFD9D9D9"/></${t}>`;
+    files.push(['xl/styles.xml', head + `<styleSheet ${ns}>` +
+      '<fonts count="5"><font><sz val="11"/><name val="Arial"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Arial"/></font><font><b/><sz val="13"/><name val="Arial"/></font><font><b/><sz val="11"/><name val="Arial"/></font><font><i/><sz val="10"/><color rgb="FF777777"/><name val="Arial"/></font></fonts>' +
+      '<fills count="6"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>' + fill('4F6478') + fill('DDEBDA') + fill('F5DEDB') + fill('FBECCB') + '</fills>' +
+      '<borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border>' + ['left','right','top','bottom'].map(side).join('') + '<diagonal/></border></borders>' +
+      '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="9">' +
+      xf(0,0,0) + xf(1,2,1) + xf(2,0,0) + xf(3,0,1) + xf(0,0,1) + xf(0,3,1) + xf(0,4,1) + xf(0,5,1) + xf(4,0,0) +
+      '</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>']);
+    sheets.forEach((sh, i) => {
+      let pane = '';
+      if(sh.freezeRow || sh.freezeCol){
+        const where = sh.freezeCol ? 'bottomRight' : 'bottomLeft';
+        pane = `<pane${sh.freezeCol ? ` xSplit="${sh.freezeCol}"` : ''} ySplit="${sh.freezeRow}" topLeftCell="${col(sh.freezeCol)}${sh.freezeRow+1}" activePane="${where}" state="frozen"/>`;
+      }
+      const rows = sh.rows.map((r, ri) => `<row r="${ri+1}">` + r.map((cell, ci) => {
+        const at = `r="${col(ci)}${ri+1}" s="${cell.s}"`;
+        if(typeof cell.v === 'number') return `<c ${at}><v>${cell.v}</v></c>`;
+        if(cell.v === '') return `<c ${at}/>`;
+        return `<c ${at} t="inlineStr"><is><t xml:space="preserve">${x(cell.v)}</t></is></c>`;
+      }).join('') + '</row>').join('');
+      files.push([`xl/worksheets/sheet${i+1}.xml`, head + `<worksheet ${ns}><sheetViews><sheetView workbookViewId="0">${pane}</sheetView></sheetViews><cols>` +
+        sh.widths.map((w,ci) => `<col min="${ci+1}" max="${ci+1}" width="${w}" customWidth="1"/>`).join('') + `</cols><sheetData>${rows}</sheetData></worksheet>`]);
+    });
+
+    const enc = new TextEncoder();
+    const crc32 = b => { let v = ~0; for(let i=0;i<b.length;i++){ v ^= b[i]; for(let k=0;k<8;k++) v = (v>>>1) ^ (0xEDB88320 & -(v&1)); } return (~v)>>>0; };
+    const parts = [], central = [];
+    let offset = 0, centralSize = 0;
+    files.forEach(([path, text]) => {
+      const name = enc.encode(path), data = enc.encode(text), crc = crc32(data);
+      const h = new DataView(new ArrayBuffer(30));
+      [[0,0x04034b50,4],[4,20,2],[12,0x21,2],[14,crc,4],[18,data.length,4],[22,data.length,4],[26,name.length,2]]
+        .forEach(([o,v,n]) => n === 4 ? h.setUint32(o,v,true) : h.setUint16(o,v,true));
+      parts.push(h.buffer, name, data);
+      const e = new DataView(new ArrayBuffer(46));
+      [[0,0x02014b50,4],[4,20,2],[6,20,2],[14,0x21,2],[16,crc,4],[20,data.length,4],[24,data.length,4],[28,name.length,2],[42,offset,4]]
+        .forEach(([o,v,n]) => n === 4 ? e.setUint32(o,v,true) : e.setUint16(o,v,true));
+      central.push(e.buffer, name);
+      centralSize += 46 + name.length;
+      offset += 30 + name.length + data.length;
+    });
+    const end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0,0x06054b50,true); end.setUint16(8,files.length,true); end.setUint16(10,files.length,true);
+    end.setUint32(12,centralSize,true); end.setUint32(16,offset,true);
+    return new Blob([...parts, ...central, end.buffer], {type: ct + '.sheet'});
+  }
+
+  let sheetExportUrl = null;
+  $('exportSheetBtn').addEventListener('click', async () => {
     const out = $('exportSheetResult');
-    const rowCount = tsv.split('\n').length - 1;
-    if(rowCount <= 0){
+    await flushAutosave();
+    const sessions = (await getAllSessions()).filter(sessionHasLoggedData); // ascending by date
+    const sheets = buildExportSheets(sessions);
+    if(sheets.length < 3){
       out.innerHTML = `<div class="backup-msg err">No logged sets yet — log a session first.</div>`;
       return;
     }
+    // Copy text = the grouped day tables, stacked, for pasting into an open sheet.
+    const tsv = sheets.slice(1, -1).map(sh =>
+      sh.rows.map(r => r.map(cell => tsvEscape(cell.v)).join('\t')).join('\n')).join('\n\n');
 
-    const filename = `ruby-lifts-sets-${todayStr()}.csv`;
-    const blob = new Blob([tsv], {type:'text/tab-separated-values'});
-    const url = URL.createObjectURL(blob);
-
+    if(sheetExportUrl) URL.revokeObjectURL(sheetExportUrl);
+    sheetExportUrl = URL.createObjectURL(makeXlsx(sheets));
     out.innerHTML = `
       <div class="backup-out">
-        <label>${rowCount} set${rowCount===1?'':'s'}</label>
-        <textarea readonly>${tsv.replace(/</g,'&lt;')}</textarea>
+        <label>Ready — summary + ${sheets.length-2} workout tab${sheets.length===3?'':'s'} + all sets</label>
         <div class="backup-actions">
-          <a class="btn" href="${url}" download="${filename}" id="downloadSheetLink">Download file</a>
+          <a class="btn" href="${sheetExportUrl}" download="ruby-lifts-progress-${todayStr()}.xlsx" id="downloadSheetLink">Download spreadsheet</a>
           <button class="btn ghost" id="copySheetBtn">Copy text</button>
         </div>
         <div class="backup-msg" id="sheetMsg"></div>
       </div>
     `;
     $('copySheetBtn').addEventListener('click', async () => {
-      const ta = out.querySelector('textarea');
-      const showSheetMsg = (msg, ok) => {
+      const show = (msg, ok) => {
         const el = $('sheetMsg');
-        if(!el) return;
         el.textContent = msg;
         el.className = 'backup-msg ' + (ok ? 'ok' : 'err');
       };
       try{
         await navigator.clipboard.writeText(tsv);
-        showSheetMsg('Copied — paste into a spreadsheet.', true);
+        show('Copied — paste into a spreadsheet.', true);
       }catch(e){
-        ta.focus(); ta.select();
-        try{ document.execCommand('copy'); showSheetMsg('Copied — paste into a spreadsheet.', true); }
-        catch(e2){ showSheetMsg('Could not copy automatically — select the text above and copy manually.', false); }
+        show("Couldn't copy — use Download spreadsheet instead.", false);
       }
     });
   });
